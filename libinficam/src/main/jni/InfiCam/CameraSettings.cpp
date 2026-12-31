@@ -18,6 +18,7 @@ CameraSettings::CameraSettings() {
 	temperature_range = CameraTemperatureRange::RANGE_N20_120;
 	lens = 130;// 13.0mm by default. Never changed by official app (?). The code can handle 8.6mm as well.
 	use_raw_logic = false;
+	use_split_frame = false;
 }
 
 CameraSettings::CameraSettings(const CameraSettings& other) {
@@ -34,7 +35,8 @@ bool CameraSettings::operator==(const CameraSettings& other) const {
 	   distance != other.distance ||
 	   temperature_range != other.temperature_range ||
 	   lens != other.lens ||
-	   use_raw_logic != other.use_raw_logic){
+	   use_raw_logic != other.use_raw_logic ||
+	   use_split_frame != other.use_split_frame){
 		   return  false;
 	   }
 	return true;
@@ -60,9 +62,10 @@ void CameraSettings::copy_helper(const CameraSettings& other){
 	temperature_range.store(other.temperature_range.load());
 	lens.store(other.lens.load());
 	use_raw_logic.store(other.use_raw_logic.load());
+	use_split_frame.store(other.use_split_frame.load());
 	max_temperature_clipping.store(other.max_temperature_clipping.load());
 }
 
 std::vector<std::array<float,2>> CameraSettings::get_temperature_ranges(){ // NOLINT(*-convert-member-functions-to-static) //Keep this for future camera models
-	return temperature_ranges;
+	return use_split_frame ? split_temperature_ranges : temperature_ranges;
 }

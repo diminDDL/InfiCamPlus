@@ -4,6 +4,7 @@
 #include "CameraSettings.h"
 #include "UVCDevice.h"
 #include "InfiFrame.h"
+#include "SplitCommands.h"
 #include <cstdint>
 #include <cmath> /* NAN */
 #include <future>
@@ -105,6 +106,28 @@ private:
 
 	void set_float(const int addr, const float val);
 	void set_ushort(const int addr, const uint16_t val);
+
+	/*
+	 * Split frame (Tiny1-C, Tiny2C) cameras. Their commands take up to 30s, so the shutter thread runs them:
+	 * set a request, split_busy, and signal shutter_request, all while holding shutter_mutex.
+	 */
+	bool split_init_request = false;
+	bool split_shutter_request = false;
+	int split_gain_request = -1; //SplitCommands::Gain, -1 for none
+	std::atomic_bool split_busy = false; //requests are queued or running
+	std::atomic_bool split_worker_active = false; //the shutter thread is using the USB connection
+	steady_clock::time_point split_stream_start;
+	std::vector<float> split_temp; //output frame
+	CameraSettings split_table_settings; //settings that the conversion table was made with
+	bool split_table_ready = false;
+
+	bool split_pending() const { return split_init_request || split_shutter_request || split_gain_request >= 0; }
+	void run_split_commands(); //shutter thread only, with shutter_mutex held
+	void set_split_gain(SplitCommands & commands, SplitCommands::Gain gain);
+	void handle_split_frame(const uvc_frame_t *frame);
+
+	/* These don't store settings themselves, so we own the data (see DATA OWNERSHIP). */
+	bool settings_are_local() const { return cam_settings.use_raw_logic || cam_settings.use_split_frame; }
 
 	void refresh_auto_shut_interval();
 	void start_raw_frame_validation();

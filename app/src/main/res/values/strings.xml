@@ -5,6 +5,7 @@
 	<string name="msg_connected">%s connected.</string>
 	<string name="msg_calibrating">Calibrating</string>
 	<string name="msg_connect_failed">Failed to connect.</string>
+	<string name="msg_unrecognized">USB camera not recognized: %1$s (%2$s)</string>
 	<string name="msg_captured">Captured.</string>
 	<string name="msg_permdenied_cam">Camera permission denied.</string>
 	<string name="msg_permdenied_usb">USB permission denied.</string>

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstddef> /* size_t */
 #include <string>
+#include <vector>
 
 
 /* A class to help analyze frames coming from an InfiRay thermal camera, this is all the passive
@@ -36,6 +37,10 @@ public:
 	bool updateSettings(const uint16_t *fourLinePara);
 	bool updateTable(const uint16_t * frame);
 
+	//for split frame sensors (Tiny1-C, Tiny2C)
+	void updateSplitTable(); //call when the settings change
+	int split_frame_to_temp(const uint16_t * frame, float * temp) const; // returns extrapolated pixel count
+
 	//sensor value to temperature
 	int frame_to_temp(const uint16_t * frame, float * temp) const; // returns extrapolated pixel count
 	int nativeSignalMin() const { return native_signal_min; }
@@ -52,6 +57,7 @@ public:
 private:
 
 	static const int METADATA_HEIGHT = 4;
+	static const int SPLIT_VISION_HEIGHT = 192;
 
 	static const int DESTRIPE_CONTRAST_LIMIT=16; //from official app
 	static const int DESTRIPE_VOTE_CAP=4; //custom, may need adjustment
@@ -65,6 +71,8 @@ private:
 
 	float temperature_table[0x4000]{};
 	int native_signal_min = 0;
+	std::vector<float> split_table; //only allocated for split frame sensors
+	int split_signal_min = 0;
 
 	static int rangeToDeviceRange(CameraTemperatureRange t);
 

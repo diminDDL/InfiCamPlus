@@ -15,6 +15,26 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 
+/* Some cameras stack the picture and the temperatures in a single YUYV frame:
+ *   256x384 for the Tiny1-C (P2 Pro, TC001), 256x386 for the Tiny2C (M256).
+ *   No other supported camera has those sizes, so recognize them by it: the names and ids they
+ *   report are not reliable. Returns the frame height, or 0 when it's not such a camera.
+ */
+static int find_split_frame(uvc_device_handle_t *devh) {
+	int height = 0;
+	for (const uvc_format_desc_t *f = uvc_get_format_descs(devh); f != nullptr; f = f->next) {
+		const bool yuyv = f->bDescriptorSubtype == UVC_VS_FORMAT_UNCOMPRESSED &&
+				memcmp(f->fourccFormat, "YUY2", 4) == 0;
+		for (const uvc_frame_desc_t *d = f->frame_descs; d != nullptr; d = d->next) {
+			LOGI("UVC mode: format %d type=%d yuyv=%d %dx%d\n",
+				 f->bFormatIndex, (int)f->bDescriptorSubtype, (int)yuyv, d->wWidth, d->wHeight);
+			if (yuyv && d->wWidth == 256 && (d->wHeight == 384 || d->wHeight == 386))
+				height = d->wHeight;
+		}
+	}
+	return height;
+}
+
 void *UVCDevice::usb_handle_events(void *arg) {
 	struct timeval timeout = { .tv_sec = 0, .tv_usec = 50000 };
 	auto *p = (UVCDevice *) arg;
@@ -50,7 +70,7 @@ void UVCDevice::getDeviceInfo(uint16_t * vendorId, char ** manufacturerName, cha
 	}
 }
 
-int UVCDevice::connect(int fd, int & width, int & height, bool & use_raw_logic) {
+int UVCDevice::connect(int fd, int & width, int & height, bool & use_raw_logic, bool & use_split_frame) {
 	disconnect(); /* Disconnect if connected. */
 	usb_fd = fd;
 	usb_thread_stop = 0;
@@ -97,11 +117,14 @@ int UVCDevice::connect(int fd, int & width, int & height, bool & use_raw_logic) 
 		){
 		use_raw_logic = true;
 	}
-	if(vendorId == 0xBDA){ //p2pro
+	const int split_height = find_split_frame(uvc_devh);
+	use_split_frame = split_height != 0;
+	if((vendorId == 0xBDA || vendorId == 0x3474) && !use_split_frame){ //not a layout we know (or an ordinary webcam)
+		LOGE("USB camera %04x without a known thermal video mode, not supported.\n", vendorId);
         free(manufacturerName);
         free(productName);
         disconnect();
-		return 99; //TODO: Not supported right now. Fix this.
+		return 99;
 	}
 
 	LOGI("UVC device connected: vendorId=%x manufacturerName=%s productName=%s\n",vendorId,manufacturerName?manufacturerName:"",productName?productName:"");
@@ -114,6 +137,16 @@ int UVCDevice::connect(int fd, int & width, int & height, bool & use_raw_logic) 
 	}
 
 
+
+	if(use_split_frame){
+		LOGI("Split frame camera detected, height=%d\n", split_height);
+		use_raw_logic = false;
+		format = UVC_FRAME_FORMAT_YUYV; //there may be an MJPEG mode of the same size
+		width = 256;
+		height = split_height;
+		return 0;
+	}
+	format = UVC_FRAME_FORMAT_ANY;
 
 	/* Get the first supported size. */
 	const uvc_format_desc_t *format_desc = uvc_get_format_descs(uvc_devh);
@@ -196,6 +229,19 @@ int UVCDevice::set_zoom_abs(uint16_t val) {
 		return 1;
 	LOGD("UVC sending zoom command => %d (hex %x)\n",val,val);
 	return uvc_set_zoom_abs(uvc_devh, val);
+}
+
+bool UVCDevice::vendor_write(uint8_t request, uint16_t value, uint16_t index, const uint8_t *data, uint16_t len) {
+	if (uvc_devh == nullptr)
+		return false;
+	return libusb_control_transfer(get_libusb_handle(), 0x41, request, value, index,
+								   const_cast<uint8_t *>(data), len, 500) == len;
+}
+
+bool UVCDevice::vendor_read(uint8_t request, uint16_t value, uint16_t index, uint8_t *data, uint16_t len) {
+	if (uvc_devh == nullptr)
+		return false;
+	return libusb_control_transfer(get_libusb_handle(), 0xC1, request, value, index, data, len, 500) == len;
 }
 
 libusb_device_handle * UVCDevice::get_libusb_handle() {

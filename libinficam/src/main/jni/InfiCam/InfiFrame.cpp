@@ -20,7 +20,7 @@ static float read_float(const uint16_t *data, const int offset) {
 
 
 InfiFrame::InfiFrame(CameraSettings & p_cam_settings, const int stream_width, const int stream_height):
-	cam_settings(p_cam_settings), width(stream_width), stream_height(stream_height), vision_height(stream_height-METADATA_HEIGHT) {
+	cam_settings(p_cam_settings), width(stream_width), stream_height(stream_height), vision_height(p_cam_settings.use_split_frame ? SPLIT_VISION_HEIGHT : stream_height-METADATA_HEIGHT) {
 
 	gain_k_buffer = new uint16_t[width*vision_height];
 	offset_b_buffer_accu = new uint32_t[width*vision_height];
@@ -124,6 +124,47 @@ int InfiFrame::frame_to_temp(const uint16_t * frame, float * temp) const {
 		if(frame[i] > 0x3FFF){__android_log_assert(nullptr, nullptr,"Big image processing bug.");}
 		temp[i] = temperature_table[frame[i]];
 		extrapolated += frame[i] < native_signal_min;
+	}
+	return extrapolated;
+}
+
+/*
+ * Split frame cameras send black body temperatures in 1/64 K (we disable their own
+ * corrections). Correct for emissivity, reflections and atmosphere here:
+ *	measured = emissivity * trans * object + (1 - emissivity) * trans * reflected + (1 - trans) * air
+ * with everything as T^4. The transmittance model is the one from thermometryT4Line().
+ */
+void InfiFrame::updateSplitTable(){
+	split_table.resize(0x10000);
+	const double air = cam_settings.air_temperature;
+	const double emissivity = cam_settings.emissivity;
+	const double root_distance = sqrt((double)cam_settings.distance);
+	const double root_water = sqrt(exp(1.5587 + air * 0.06939 - air * air * 0.00027816 + air * air * air * 6.8455e-07) *
+								   cam_settings.humidity);
+	const double trans = 1.9 * exp((root_water * -0.002276 + 0.006569) * -root_distance) -
+						 0.9 * exp((root_water * -0.00667 + 0.01262) * -root_distance);
+	const double offset = (1.0 - emissivity) * trans * pow(cam_settings.reflection_temperature + 273.15, 4.0) +
+						  (1.0 - trans) * pow(air + 273.15, 4.0);
+	split_signal_min = 0;
+	for(int i = 0 ; i < 0x10000 ; i++){
+		const double object = (pow(i / 64.0, 4.0) - offset) / (emissivity * trans);
+		if(object <= 0.0){ //darker than the reflections alone, there is no solution
+			split_signal_min = i + 1;
+			continue;
+		}
+		split_table[i] = (float)(sqrt(sqrt(object)) - 273.15);
+	}
+	for(int i = 0 ; i < split_signal_min ; i++){ //offset is at most the reflected/air radiance, so split_signal_min is in range
+		split_table[i] = split_table[split_signal_min & 0xFFFF];
+	}
+	cam_settings.max_temperature_clipping = split_table[0xFFFF];
+}
+
+int InfiFrame::split_frame_to_temp(const uint16_t * frame, float * temp) const {
+	int extrapolated = 0;
+	for(int i = 0 ; i < width*vision_height ; i++){
+		temp[i] = split_table[frame[i]];
+		extrapolated += frame[i] < split_signal_min;
 	}
 	return extrapolated;
 }

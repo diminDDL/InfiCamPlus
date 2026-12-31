@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <resources>
 	<usb-device class="239" subclass="2" />
+	<usb-device vendor-id="13428" product-id="17185" /> <!-- 3474:4321, M256 -->
 </resources>

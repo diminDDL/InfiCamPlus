@@ -1,6 +1,8 @@
 #include "InfiCam.h"
 #include "CameraSettings.h"
 #include "InfiFrame.h"
+#include "Tiny1C.h"
+#include "Tiny2C.h"
 #include "Utils.h"
 
 #include <cstdint>
@@ -46,6 +48,9 @@ static float temperature_variance(const float *temp, const int count, int &valid
  * Raw sensors:
  *	InfiCam owns the data. Commands to change data trigger the "settings_callback" immediately.
  *
+ * Split frame sensors (Tiny1-C, Tiny2C):
+ *	Same as raw sensors.
+ *
  * Non-raw sensors:
  *	Camera owns the data. InfiCam has a snapshot of the data updated when a new frame comes.
  *	If the new frame shows the settings have changed, we trigger the "settings_callback".
@@ -86,10 +91,12 @@ InfiCam::~InfiCam(){
 int InfiCam::connect(const int uvc_fd, int & output_width, int & output_height, settings_callback_t * p_settings_callback) {
 	int width, height;
 	bool use_raw_logic = false;
-	if (dev.connect(uvc_fd, width, height, use_raw_logic)) {
+	bool use_split_frame = false;
+	if (dev.connect(uvc_fd, width, height, use_raw_logic, use_split_frame)) {
 		return 2;
 	}
 	cam_settings.use_raw_logic = use_raw_logic; //atomics, so we have to do it here
+	cam_settings.use_split_frame = use_split_frame;
 	const bool supported_width = width == 240 || width == 256 || width == 384 || width == 640;
 	if(height <= 4 || !supported_width || (use_raw_logic && (width != 256 || height != 196))){
 		LOGE("Unsupported camera stream layout: %dx%d raw=%d\n", width, height, use_raw_logic);
@@ -116,7 +123,7 @@ int InfiCam::connect(const int uvc_fd, int & output_width, int & output_height, 
 	 * V2/raw cameras intentionally select the mode after streaming because their
 	 * calibration data is delivered through the stream.
 	 */
-	if(!cam_settings.use_raw_logic){
+	if(!cam_settings.use_raw_logic && !cam_settings.use_split_frame){
 		pthread_mutex_lock(&command_mutex);
 		dev.set_zoom_abs(CMD_MODE_TEMP);
 		pthread_mutex_unlock(&command_mutex);
@@ -175,6 +182,8 @@ int InfiCam::stream_start(frame_callback_t *cb) {
 	nonraw_table_ready = false;
 	raw_range_confirmed = false;
 	raw_range_requested = false;
+	split_stream_start = steady_clock::now();
+	split_table_ready = false;
 	if (dev.stream_start(uvc_frame_callback, this,
 						 infiframe->width, infiframe->stream_height,
 						 cam_settings.use_raw_logic)) {
@@ -182,6 +191,17 @@ int InfiCam::stream_start(frame_callback_t *cb) {
 		return 1;
 	}
 	is_ready = true;
+
+	if(cam_settings.use_split_frame){
+		pthread_mutex_lock(&shutter_mutex);
+		split_busy = true;
+		split_init_request = true;
+		pthread_cond_signal(&shutter_request);
+		pthread_mutex_unlock(&shutter_mutex);
+		settle_start_time = steady_clock::now();
+		LOGD("Split frame stream started.\n");
+		return 0;
+	}
 
 	Utils::sleep(300); //from official implementation
 
@@ -258,6 +278,7 @@ void InfiCam::stream_stop() {
 	range_validation_holds_shutter = false;
 	keep_shutter_closed = false;
 	pthread_mutex_unlock(&shutter_mutex);
+	while(split_worker_active){ Utils::sleep(5); } //is_ready is false, so it gives up quickly
 	pthread_mutex_lock(&cal_mutex);
 	pthread_cond_broadcast(&cal_request);
 	pthread_mutex_unlock(&cal_mutex);
@@ -274,12 +295,22 @@ void * InfiCam::shutter_thread_func(void * arg){
 	auto * t = (InfiCam*) arg; //t -> this
 	while(!t->exit_all_theads){
 		pthread_mutex_lock(&t->shutter_mutex);
-		pthread_cond_wait(&t->shutter_request, &t->shutter_mutex);
+		if(!t->exit_all_theads && !t->split_pending()){ //requests may have come in while we were busy
+			pthread_cond_wait(&t->shutter_request, &t->shutter_mutex);
+		}
 		if(t->exit_all_theads){
 			pthread_mutex_unlock(&t->shutter_mutex);
 			break;
 		}
 		if(!t->is_ready){
+			t->split_init_request = t->split_shutter_request = false;
+			t->split_gain_request = -1;
+			t->split_busy = false;
+			pthread_mutex_unlock(&t->shutter_mutex);
+			continue;
+		}
+		if(t->cam_settings.use_split_frame){
+			t->run_split_commands();
 			pthread_mutex_unlock(&t->shutter_mutex);
 			continue;
 		}
@@ -302,6 +333,52 @@ void * InfiCam::shutter_thread_func(void * arg){
 }
 
 
+void InfiCam::run_split_commands(){
+	Tiny1C tiny1(dev, is_ready);
+	Tiny2C tiny2(dev, is_ready);
+	SplitCommands & commands = infiframe->stream_height == 386 ? (SplitCommands &)tiny2 : tiny1;
+	split_worker_active = true;
+	while(is_ready && split_pending()){
+		const bool init = split_init_request;
+		const bool shutter = split_shutter_request;
+		const int gain = split_gain_request;
+		split_init_request = split_shutter_request = false;
+		split_gain_request = -1;
+		pthread_mutex_unlock(&shutter_mutex);
+
+		if(init){
+			commands.init(); //We do the corrections ourselves, see InfiFrame::updateSplitTable()
+		}
+		if(gain >= 0){
+			set_split_gain(commands, (SplitCommands::Gain)gain);
+		}
+		if(shutter && !commands.shutter_calibration()){
+			LOGW("Shutter calibration failed.\n");
+		}
+
+		pthread_mutex_lock(&shutter_mutex);
+	}
+	split_busy = split_pending();
+	split_worker_active = false;
+}
+
+void InfiCam::set_split_gain(SplitCommands & commands, const SplitCommands::Gain gain){
+	SplitCommands::Gain current;
+	if(commands.get_gain(current) && current == gain){
+		return;
+	}
+	if(commands.set_gain(gain) || !is_ready){
+		return;
+	}
+	LOGE("Range change failed.\n");
+	if(commands.get_gain(current)){ //show the range that is really in use
+		cam_settings.temperature_range = current == SplitCommands::GAIN_LOW ?
+				CameraTemperatureRange::RANGE_120_400 : CameraTemperatureRange::RANGE_N20_120;
+		settings_callback(inficam_jni, cam_settings);
+	}
+}
+
+
 void InfiCam::calibrate(){
 	if(!is_ready) { return; }
 	if(suppress_calibration.load()){
@@ -309,6 +386,17 @@ void InfiCam::calibrate(){
 		return;
 	}
 	suppressed_calibration_pending = false;
+	if(cam_settings.use_split_frame){
+		pthread_mutex_lock(&shutter_mutex);
+		split_busy = true; //before is_shutter_calibrating, or the frame callback might think we're done
+		split_shutter_request = true;
+		calibration_shutter_time = steady_clock::now();
+		is_calibrating = true;
+		is_shutter_calibrating = true;
+		pthread_cond_signal(&shutter_request);
+		pthread_mutex_unlock(&shutter_mutex);
+		return;
+	}
 	is_calibrating = true;
 	is_shutter_calibrating = true;
 	pthread_mutex_lock(&shutter_mutex);
@@ -349,6 +437,10 @@ void InfiCam::setSmartCalibrationEnabled(bool enabled){
 
 void InfiCam::lock_shutter(){
 	if(!is_ready) { return; }
+	if(cam_settings.use_split_frame){ //no known safe command for this
+		LOGW("This camera can't keep its shutter closed.\n");
+		return;
+	}
 	pthread_mutex_lock(&shutter_mutex);
 	keep_shutter_closed = true;
 	pthread_cond_signal(&shutter_request);
@@ -382,6 +474,49 @@ bool InfiCam::reset_cal_on_bad_data(InfiCam * t, const uint16_t * frame){
 }
 
 /*
+ * The top of the frame is an image for display, the last 192 rows are the temperatures (the Tiny2C
+ * has 2 rows with other information in between). The camera
+ * does all the processing, and also triggers its own shutter when it drifts.
+ */
+void InfiCam::handle_split_frame(const uvc_frame_t *frame){
+	const size_t pixels = (size_t)infiframe->width * infiframe->vision_height;
+	const size_t total = (size_t)infiframe->width * infiframe->stream_height;
+	if(frame->data == nullptr || frame->data_bytes != total * sizeof(uint16_t)){ //too long happens too, around shutter events
+		LOGW("Ignoring malformed split frame (%zu bytes)\n", (size_t)frame->data_bytes);
+		return;
+	}
+	const uint16_t * raw = (const uint16_t *)frame->data + (total - pixels);
+
+	/* A cold camera sends a constant value for the first seconds. */
+	if(Utils::ms_since(split_stream_start) < 15000 && std::equal(raw + 1, raw + pixels, raw)){
+		return;
+	}
+
+	if(is_shutter_calibrating){
+		if(split_busy || Utils::ms_since(calibration_shutter_time) < 800){
+			return;
+		}
+		LOGI("Calibration complete\n");
+		pthread_mutex_lock(&cal_mutex);
+		is_shutter_calibrating = false;
+		is_calibrating = false;
+		pthread_cond_broadcast(&cal_request); //tell anyone waiting that cal is done
+		pthread_mutex_unlock(&cal_mutex);
+	}
+
+	const CameraSettings current = cam_settings;
+	if(!split_table_ready || current != split_table_settings){
+		infiframe->updateSplitTable();
+		split_table_settings = current;
+		split_table_ready = true;
+	}
+	split_temp.resize(pixels);
+	const int extrapolated_pixels = infiframe->split_frame_to_temp(raw, split_temp.data());
+	delivered_frame_count++;
+	frame_callback(inficam_jni, split_temp.data(), cam_settings, extrapolated_pixels);
+}
+
+/*
  * Receives the raw UVC frames.
  * If non-raw sensor, simply passes it along.
  * If raw sensor, decodes the packets, then applies calibration and pre-processing.
@@ -402,6 +537,11 @@ void InfiCam::uvc_frame_callback(uvc_frame_t *frame, void *user_ptr){
 		t->frame_stats_start = steady_clock::now();
 		t->received_frame_count = 0;
 		t->delivered_frame_count = 0;
+	}
+
+	if(t->cam_settings.use_split_frame){
+		t->handle_split_frame(frame);
+		return;
 	}
 
 	if(!t->cam_settings.use_raw_logic){
@@ -741,6 +881,18 @@ void InfiCam::set_range(const int range) {
 	}
 
 	const auto requested_range = (CameraTemperatureRange)range;
+	if(cam_settings.use_split_frame){
+		pthread_mutex_lock(&shutter_mutex);
+		split_busy = true;
+		split_gain_request = range == 0 ? SplitCommands::GAIN_HIGH : SplitCommands::GAIN_LOW;
+		pthread_cond_signal(&shutter_request);
+		pthread_mutex_unlock(&shutter_mutex);
+		if(cam_settings.temperature_range != requested_range){
+			cam_settings.temperature_range = requested_range;
+			settings_callback(inficam_jni, cam_settings);
+		}
+		return;
+	}
 	raw_range_requested = true;
 	LOGD("set_range %d (cur %d)\n", range, (int)cam_settings.temperature_range);
 	if(cam_settings.use_raw_logic && raw_range_confirmed.load() && requested_range == cam_settings.temperature_range){
@@ -772,7 +924,7 @@ void InfiCam::set_correction(const float corr) {
 	if(!is_ready) { return; }
 	if(!std::isfinite(corr)){ LOGE("Ignoring non-finite correction.\n"); return; }
 	LOGD("set_correction %f (cur %f)\n",corr,(float)cam_settings.temperature_correction);
-	if(cam_settings.use_raw_logic){
+	if(settings_are_local()){
 		if(cam_settings.temperature_correction != corr){
 			cam_settings.temperature_correction = corr;
 			settings_callback(inficam_jni, cam_settings);
@@ -786,7 +938,7 @@ void InfiCam::set_temp_reflected(const float t_ref) {
 	if(!is_ready) { return; }
 	if(!std::isfinite(t_ref) || t_ref <= -273.15f){ LOGE("Ignoring invalid reflected temperature.\n"); return; }
 	LOGD("set_temp_reflected %f (cur %f)f\n",t_ref,(float)cam_settings.reflection_temperature);
-	if(cam_settings.use_raw_logic){
+	if(settings_are_local()){
 		if(cam_settings.reflection_temperature != t_ref){
 			cam_settings.reflection_temperature = t_ref;
 			settings_callback(inficam_jni, cam_settings);
@@ -800,7 +952,7 @@ void InfiCam::set_temp_air(const float t_air) {
 	if(!is_ready) { return; }
 	if(!std::isfinite(t_air) || t_air <= -273.15f){ LOGE("Ignoring invalid air temperature.\n"); return; }
 	LOGD("set_temp_air %f (cur %f)\n",t_air,(float)cam_settings.air_temperature);
-	if(cam_settings.use_raw_logic){
+	if(settings_are_local()){
 		if(cam_settings.air_temperature != t_air){
 			cam_settings.air_temperature = t_air;
 			settings_callback(inficam_jni, cam_settings);
@@ -815,7 +967,7 @@ void InfiCam::set_humidity(const float humi) {
 	if(!std::isfinite(humi)){ LOGE("Ignoring non-finite humidity.\n"); return; }
 	const float safe_humi = std::clamp(humi, 0.0f, 1.0f);
 	LOGD("set_humidity %f (normalized %f, cur %f)\n",humi,safe_humi,(float)cam_settings.humidity);
-	if(cam_settings.use_raw_logic){
+	if(settings_are_local()){
 		if(cam_settings.humidity != safe_humi){
 			cam_settings.humidity = safe_humi;
 			settings_callback(inficam_jni, cam_settings);
@@ -830,7 +982,7 @@ void InfiCam::set_emissivity(const float emi) {
 	const float safe_emi = std::isfinite(emi) ? std::clamp(emi, 0.01f, 1.0f) : 0.95f;
 	LOGD("set_emissivity %f (normalized %f, cur %f)\n",
 			emi, safe_emi, (float) cam_settings.emissivity);
-	if(cam_settings.use_raw_logic){
+	if(settings_are_local()){
 		if(cam_settings.emissivity != safe_emi){
 			cam_settings.emissivity = safe_emi;
 			settings_callback(inficam_jni, cam_settings);
@@ -843,7 +995,7 @@ void InfiCam::set_emissivity(const float emi) {
 void InfiCam::set_distance(const uint16_t dist) {
 	if(!is_ready) { return; }
 	LOGD("set_distance %d (cur %d)\n",dist,(int)cam_settings.distance);
-	if(cam_settings.use_raw_logic){
+	if(settings_are_local()){
 		if(cam_settings.distance != dist){
 			cam_settings.distance = dist;
 			settings_callback(inficam_jni, cam_settings);
@@ -855,8 +1007,8 @@ void InfiCam::set_distance(const uint16_t dist) {
 
 void InfiCam::store_params(){
 	if(!is_ready) { return; }
-	if(cam_settings.use_raw_logic){
-		LOGE("Saving parameters to RAW sensors is not possible.");
+	if(settings_are_local()){
+		LOGE("Saving parameters to this camera is not possible.");
 	} else {
 		LOGD("Saving parameters to camera.");
 		pthread_mutex_lock(&command_mutex);

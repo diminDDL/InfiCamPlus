@@ -22,6 +22,8 @@ LOCAL_LDLIBS := -ldl -llog -landroid
 LOCAL_SHARED_LIBRARIES += usb1.0 uvc
 LOCAL_SRC_FILES := \
 		UVCDevice.cpp \
+		Tiny1C.cpp \
+		Tiny2C.cpp \
 		InfiFrame.cpp \
 		InfiCam.cpp \
 		InfiCamJNI.cpp \

@@ -3,6 +3,7 @@
 
 
 #include <stdint.h>
+#include <array>
 #include <atomic>
 #include <vector>
 
@@ -14,6 +15,7 @@ typedef enum{
 
 class CameraSettings {
 		static inline std::vector<std::array<float,2>> temperature_ranges={{-20.0f,120.0f},{120.0f,400.0f}};
+		static inline std::vector<std::array<float,2>> split_temperature_ranges={{-20.0f,150.0f},{50.0f,450.0f}}; //high gain, low gain
 
 public:
 
@@ -26,6 +28,7 @@ public:
 	std::atomic<CameraTemperatureRange> temperature_range{};
 	std::atomic<int> lens{};
 	std::atomic<bool> use_raw_logic{}; //Only used by T2x V2 for now.
+	std::atomic<bool> use_split_frame{}; //Tiny1-C and Tiny2C cameras (P2 Pro, TC001, M256), these send ready-made temperatures.
 	std::atomic<float> max_temperature_clipping{};
 
 	CameraSettings();

@@ -17,6 +17,7 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
+import android.hardware.usb.UsbConstants;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
 import android.os.BatteryManager;
@@ -185,40 +186,64 @@ public class MainActivity extends BaseActivity {
 	private ImgCompressThread imgCompressThread;
 
 
+	private static boolean hasVideoInterface(UsbDevice dev) {
+		for (int i = 0; i < dev.getInterfaceCount(); ++i) {
+			if (dev.getInterface(i).getInterfaceClass() == UsbConstants.USB_CLASS_VIDEO)
+				return true;
+		}
+		return false;
+	}
+
+	/* P2 Pro, TC001 and the like only report the generic id and name ("USB Camera") of their Realtek
+	 *   USB bridge (0bda), the M256 is a "Camera" 3474:4321. The native code checks for the thermal
+	 *   video mode when connecting.
+	 */
+	private static boolean isSplitFrameCamera(UsbDevice dev) {
+		int vid = dev.getVendorId();
+		return (vid == 0x0BDA || vid == 0x3474) && hasVideoInterface(dev);
+	}
+
 	private final USBMonitor usbMonitor = new USBMonitor() {
 		@Override
 		public void onDeviceFound(UsbDevice p_usb_device) {
-			if(p_usb_device.getProductName() == null){
-				return;
+			String product_name = p_usb_device.getProductName();
+			if(product_name == null){
+				product_name = "";
 			}
 			//From original app, yes it's big.
-			boolean is_ours =
-				!p_usb_device.getProductName().contains("Search") &&
-				(p_usb_device.getProductName().contains("FX3") ||
-					p_usb_device.getProductName().contains("PNS") ||
-					p_usb_device.getProductName().contains("T5") ||
-					p_usb_device.getProductName().contains("T2_V2") ||
-					p_usb_device.getProductName().contains("T2S+") ||
-					p_usb_device.getProductName().contains("T2-Mg_V2") ||
-					p_usb_device.getProductName().contains("Xtherm") ||
-					p_usb_device.getProductName().contains("Xmodule") ||
-					p_usb_device.getProductName().contains("S0") ||
-					p_usb_device.getProductName().contains("S1") ||
-					p_usb_device.getProductName().contains("T2L") ||
-					p_usb_device.getProductName().contains("T2S") ||
-					p_usb_device.getProductName().contains("DL") ||
-					p_usb_device.getProductName().contains("DV") ||
-					p_usb_device.getProductName().contains("T3S") ||
-					p_usb_device.getProductName().contains("T3H") ||
-					p_usb_device.getProductName().contains("T3-317") ||
-					p_usb_device.getProductName().contains("T3-612") ||
-					p_usb_device.getProductName().contains("T3Pro") ||
-					p_usb_device.getProductName().contains("T3C") ||
-					p_usb_device.getProductName().contains("DP") ||
-					p_usb_device.getProductName().contains("T19") ||
-					p_usb_device.getProductName().contains("DX300"));
+			boolean is_ours = isSplitFrameCamera(p_usb_device) || product_name.contains("M256") ||
+				!product_name.contains("Search") &&
+				(product_name.contains("FX3") ||
+					product_name.contains("PNS") ||
+					product_name.contains("T5") ||
+					product_name.contains("T2_V2") ||
+					product_name.contains("T2S+") ||
+					product_name.contains("T2-Mg_V2") ||
+					product_name.contains("Xtherm") ||
+					product_name.contains("Xmodule") ||
+					product_name.contains("S0") ||
+					product_name.contains("S1") ||
+					product_name.contains("T2L") ||
+					product_name.contains("T2S") ||
+					product_name.contains("DL") ||
+					product_name.contains("DV") ||
+					product_name.contains("T3S") ||
+					product_name.contains("T3H") ||
+					product_name.contains("T3-317") ||
+					product_name.contains("T3-612") ||
+					product_name.contains("T3Pro") ||
+					product_name.contains("T3C") ||
+					product_name.contains("DP") ||
+					product_name.contains("T19") ||
+					product_name.contains("DX300"));
 			if (!is_ours) {
-				Log.e("inficam","Device is not recognized: "+p_usb_device.getProductName());
+				String id = String.format(Locale.ROOT, "%04x:%04x",
+						p_usb_device.getVendorId(), p_usb_device.getProductId());
+				Log.e("inficam","Device is not recognized: "+product_name+" "+id);
+				if (usbConnection == null && hasVideoInterface(p_usb_device)) {
+					/* Show the id, it's needed to add support for a camera. */
+					messageView.showMessage(getString(R.string.msg_unrecognized, product_name, id));
+				}
 				return;
 			}
 

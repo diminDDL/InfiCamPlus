@@ -30,7 +30,7 @@ public:
 
 	~UVCDevice();
 
-	int connect(int fd, int & width, int & height, bool & use_raw_logic); /* Closes the FD on disconnect. */
+	int connect(int fd, int & width, int & height, bool & use_raw_logic, bool & use_split_frame); /* Closes the FD on disconnect. */
 	void disconnect(); /* Opening a new connection will close the previous one if it exists. */
 
 	/* The callback gets called from a dedicated thread (it's ok to block in the callback). */
@@ -38,6 +38,10 @@ public:
 	void stream_stop(); /* Attempting to stop stream is okay even when no stream. */
 
 	int set_zoom_abs(uint16_t val);
+
+	/* Vendor control transfers, only for split frame cameras. True on success. */
+	bool vendor_write(uint8_t request, uint16_t value, uint16_t index, const uint8_t *data, uint16_t len);
+	bool vendor_read(uint8_t request, uint16_t value, uint16_t index, uint8_t *data, uint16_t len);
 };
 
 #endif /* __UVCDEVICE_H__ */
